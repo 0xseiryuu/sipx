@@ -1,0 +1,34 @@
+# Local configuration and credentials
+sipx.json
+*.ppk
+*.pem
+*.key
+.env
+.env.*
+info_vm.txt
+DokumentaciaPS3*
+*.pdf
+*.pptx
+
+# Captures and generated output
+captures/*
+!captures/.gitkeep
+output/
+*.pcap
+*.pcapng
+*.wav
+*.hash
+*.potfile
+*.log
+
+# Python and editor files
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.vscode/
+.idea/
+*.swp

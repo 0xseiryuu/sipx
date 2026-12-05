@@ -1,0 +1,24 @@
+{
+  "lab": {
+    "host": "CHANGE_ME_PBX_IP",
+    "port": 5060,
+    "domain": "CHANGE_ME_SIP_DOMAIN",
+    "user": "CHANGE_ME_SIP_USER"
+  },
+  "remote": {
+    "ssh": "",
+    "key": "",
+    "iface": "any",
+    "plink": "",
+    "sudo": true
+  },
+  "capture": {
+    "bpf": "udp",
+    "rtp": true,
+    "save_dir": "captures"
+  },
+  "ui": {
+    "color": true
+  },
+  "accounts": {}
+}

@@ -1,0 +1,113 @@
+# SIPX
+
+SIPX is a command-line console for inspecting SIP/RTP traffic and building test packets in an authorized lab. It runs in an interactive shell or as one-shot commands.
+
+## Requirements
+
+- Python 3.11 or newer
+- Windows PowerShell for the commands below
+- [Npcap](https://npcap.com/) for local live capture on Windows
+- Git to clone the repository
+
+SIPX does not include credentials, private SSH keys, or packet captures. Use the tool only on systems and networks where you have permission to test.
+
+## Install
+
+Replace `<REPOSITORY_URL>` with the URL of your GitHub repository:
+
+```powershell
+git clone <REPOSITORY_URL> sipx
+cd sipx
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
+```
+
+If PowerShell blocks activation, run `Set-ExecutionPolicy -Scope Process Bypass` in that PowerShell window and activate `.venv` again.
+
+Create your local configuration:
+
+```powershell
+Copy-Item sipx.example.json sipx.json
+notepad sipx.json
+python sipx.py --version
+```
+
+Set `lab.host`, `lab.domain`, and `lab.user` in `sipx.json` to your authorized PBX and account. Keep `lab.port` at `5060` unless your lab uses another port. SIPX asks for a Digest password only when a command needs it; do not put passwords in the repository. SIPX never reads passwords from documents, PDF files, or the PBX filesystem.
+
+For example, the `lab` section can look like this with documentation-only values. Replace them with your own lab values:
+
+```json
+{
+  "lab": {
+    "host": "192.0.2.10",
+    "port": 5060,
+    "domain": "pbx.example.test",
+    "user": "alice"
+  }
+}
+```
+
+## Authentication
+
+`--user` is the SIP identity used in `From` and as the default Digest username. It is not a `user:password` pair. Pass the password with one of:
+
+```powershell
+python sipx.py methods --user alice --auth alice:secret --safe
+python sipx.py methods --user alice --password secret --safe
+"secret" | python sipx.py methods --user alice --password-stdin --safe
+$env:SIPX_PASSWORD = "secret"; python sipx.py methods --user alice --safe
+```
+
+Source order: `--auth`/`--password`, `--password-stdin`, `SIPX_PASSWORD`, `accounts.<user>.password` in `sipx.json`, then an interactive prompt. Use `--no-auth` to skip authentication entirely. `--auth` may name a different account than `--user`, which is useful when the `From` identity and the Digest account differ.
+
+## Interactive shell
+
+Start the console with `python sipx.py`. Commands after the `sipx>` prompt are typed **inside SIPX**, not in PowerShell:
+
+```text
+sipx> help
+sipx> interfaces
+sipx> methods --user YOUR_USER --safe
+sipx> extensions --extensions 100-110 --user YOUR_USER --auth YOUR_USER
+sipx> sniff --iface "YOUR_ADAPTER" --timeout 30 --save captures\session.pcap
+sipx> dialogs
+sipx> interact
+```
+
+Use `interfaces` to find the adapter carrying your lab traffic. After `sniff` finishes, `dialogs` lists captured calls and registrations. `interact` lets you select an exchange and then choose an action from its menu. Menu numbers depend on the selected exchange. For a registered `REGISTER` exchange, the **Build Hashcat digest hash** action can export a mode 11400 record.
+
+Type `exit` to leave the shell.
+
+In the authorized exercise, `methods --user YOUR_USER --yes` also probes methods that may have side effects. The `--safe` example above is the smaller first check.
+
+## One-shot examples
+
+Run these from PowerShell after editing `sipx.json`. Replace placeholder values before use:
+
+```powershell
+python sipx.py methods --user YOUR_USER --safe
+python sipx.py extensions --extensions 100-110 --user YOUR_USER --auth YOUR_USER
+python sipx.py sniff --iface "YOUR_ADAPTER" --timeout 30 --save captures\session.pcap
+python sipx.py --pcap captures\session.pcap dialogs
+python sipx.py --pcap captures\session.pcap hashcat --out captures\digest.hash
+python sipx.py invite --ext 102 --from-user YOUR_USER --from-display "Demo Caller" --dry-run --no-auth
+python sipx.py rtp --target 192.0.2.20:4000 --tone 1000 --duration 5 --dry-run
+```
+
+`--pcap` is a global option and must appear before the command. `--dry-run` builds a report without sending the SIP or RTP packets. The Hashcat export needs a captured Digest challenge and authenticated request; SIPX supports MD5 and MD5-sess records for mode 11400. The exported record contains challenge/response values, not the plaintext password. [Hashcat](https://hashcat.net/hashcat/) is a separate download.
+
+To try an exported record with Hashcat, download Hashcat and a wordlist separately. Copy `digest.hash` and `wordlist.txt` next to `hashcat.exe`, then run in that directory:
+
+```powershell
+.\hashcat.exe -m 11400 -a 0 .\digest.hash .\wordlist.txt
+```
+
+For all commands and flags, run `python sipx.py --help` or `python sipx.py <command> --help`.
+
+## Files and local data
+
+- `sipx.example.json` is a template. Your `sipx.json` stays local.
+- `captures/` is for your own PCAP, WAV, and Digest output. Its contents are ignored by Git.
+- Remote capture is optional. It requires SSH access to the PBX, `tcpdump` there, and PuTTY `plink.exe` on Windows. Supply your own SSH key; none is included.
