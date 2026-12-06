@@ -131,11 +131,13 @@ class SipClient:
     """A tiny UDP SIP client with a transaction receive loop."""
 
     def __init__(self, host: str, port: int = 5060, *, bind_ip: str = "0.0.0.0",
-                 bind_port: int = 0, timeout: float = 6.0, verbose: bool = False):
+                 bind_port: int = 0, timeout: float = 6.0, verbose: bool = False,
+                 on_message: Callable[[str, SipMessage], None] | None = None):
         self.host = host
         self.port = port
         self.timeout = timeout
         self.verbose = verbose
+        self.on_message = on_message
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind((bind_ip, bind_port))
         self.sock.connect((host, port))
@@ -156,11 +158,44 @@ class SipClient:
     def __exit__(self, *_exc) -> None:
         self.close()
 
+    def _notify(self, direction: str, data: bytes, *, src: str, dst: str,
+                src_port: int, dst_port: int, timestamp: float) -> None:
+        if self.on_message is None:
+            return
+        msg = parse_sip(data, src=src, dst=dst, src_port=src_port,
+                        dst_port=dst_port, timestamp=timestamp)
+        if msg is not None:
+            self.on_message(direction, msg)
+
     def send_only(self, text: str) -> None:
         data = text.encode("utf-8")
         self.sock.send(data)
-        self.sent.append((time.time(), self.local_ip, self.host,
+        sent_at = time.time()
+        self.sent.append((sent_at, self.local_ip, self.host,
                           self.local_port, self.port, data))
+        self._notify("sent", data, src=self.local_ip, dst=self.host,
+                     src_port=self.local_port, dst_port=self.port,
+                     timestamp=sent_at)
+        if self.verbose:
+            first = text.split("\r\n", 1)[0]
+            print(f"  -> {first}")
+
+    def send_to(self, text: str, addr: tuple[str, int]) -> None:
+        """Send a message to an explicit peer (for responses to BYE)."""
+        data = text.encode("utf-8")
+        try:
+            self.sock.sendto(data, addr)
+        except OSError:
+            # A connected UDP socket on Windows can reject a different peer.
+            # The direct-phone flow normally uses the same address; fall back
+            # to the connected peer instead of dropping the SIP response.
+            self.sock.send(data)
+        sent_at = time.time()
+        self.sent.append((sent_at, self.local_ip, addr[0],
+                          self.local_port, addr[1], data))
+        self._notify("sent", data, src=self.local_ip, dst=addr[0],
+                     src_port=self.local_port, dst_port=addr[1],
+                     timestamp=sent_at)
         if self.verbose:
             first = text.split("\r\n", 1)[0]
             print(f"  -> {first}")
@@ -173,9 +208,14 @@ class SipClient:
             return None
         except OSError:
             return None
+        received_at = time.time()
         msg = parse_sip(data, src=addr[0], dst=self.local_ip,
                         src_port=addr[1], dst_port=self.local_port,
-                        timestamp=time.time())
+                        timestamp=received_at)
+        if msg is not None:
+            self._notify("received", data, src=addr[0], dst=self.local_ip,
+                         src_port=addr[1], dst_port=self.local_port,
+                         timestamp=received_at)
         if msg and self.verbose:
             print(f"  <- {msg.summary()}")
         return msg
@@ -598,7 +638,8 @@ def place_call(*, host: str, port: int = 5060, ext: str, from_user: str = "sipx"
                from_display: str | None = None, pai: str | None = None,
                pai_display: str | None = None,
                rpid: str | None = None, duration: float = 0.0,
-               cancel_after: float | None = None, use_sdp: bool = True,
+               cancel_after: float | None = None, cancel_drain: float = 3.0,
+               use_sdp: bool = True,
                payload_type: int = 0, timeout: float = 8.0,
                user_agent_value: str = "SIPX/1.0",
                extra_headers: Sequence[tuple[str, str]] | None = None,
@@ -607,6 +648,10 @@ def place_call(*, host: str, port: int = 5060, ext: str, from_user: str = "sipx"
                dtmf: str | None = None, rtp_loop: bool = False,
                rtp_stream: RtpStream | None = None,
                on_media: Callable[[str, int], None] | None = None,
+               on_message: Callable[[str, SipMessage], None] | None = None,
+               on_server_bye: Callable[
+                   ["SipClient", SipMessage, list[SipMessage]], None
+               ] | None = None,
                dry_run: bool = False) -> CallResult:
     domain = domain or host
     if rtp_wav and not Path(rtp_wav).exists():
@@ -640,7 +685,8 @@ def place_call(*, host: str, port: int = 5060, ext: str, from_user: str = "sipx"
             name, value = header.split(":", 1)
             headers.append((name, value.strip()))
 
-    client = SipClient(host, port, timeout=timeout, verbose=False)
+    client = SipClient(host, port, timeout=timeout, verbose=False,
+                       on_message=on_message)
     rtp_sock: socket.socket | None = None
     rtp_port = 0
     if use_sdp:
@@ -764,7 +810,7 @@ def place_call(*, host: str, port: int = 5060, ext: str, from_user: str = "sipx"
                     contact=None, user_agent=user_agent_value,
                 )
                 client.send_only(cancel_text)
-                extra = client.drain(3.0, call_id=call_id)
+                extra = client.drain(cancel_drain, call_id=call_id)
                 responses += extra
                 cancel_2xx = any(m.is_response and m.cseq_method == "CANCEL"
                                  and 200 <= (m.status_code or 0) < 300
@@ -846,6 +892,18 @@ def place_call(*, host: str, port: int = 5060, ext: str, from_user: str = "sipx"
         rtp_received = 0
         received_packets: list[RtpPacket] = []
         server_bye = False
+        media_loop_ran = False
+
+        def handle_server_bye(msg: SipMessage) -> None:
+            """Answer a remote BYE or hand it to a caller-supplied handler."""
+            nonlocal server_bye
+            responses.append(msg)
+            server_bye = True
+            if on_server_bye is not None:
+                on_server_bye(client, msg, responses)
+            else:
+                client.send_only(build_response(msg))
+
         if use_sdp and media and media.address and rtp_sock is not None:
             remote_media = f"{media.address}:{media.port}"
             if on_media:
@@ -893,6 +951,7 @@ def place_call(*, host: str, port: int = 5060, ext: str, from_user: str = "sipx"
                 )
 
             if media_duration > 0:
+                media_loop_ran = True
                 target = (media.address, media.port)
                 ssrc = int.from_bytes(new_call_id("x").encode()[-4:], "big")
                 seq = 0
@@ -946,9 +1005,7 @@ def place_call(*, host: str, port: int = 5060, ext: str, from_user: str = "sipx"
                     if client.sock in readable:
                         msg = client.recv_one(0.01)
                         if msg and msg.is_request and msg.method == "BYE":
-                            client.send_only(build_response(msg))
-                            responses.append(msg)
-                            server_bye = True
+                            handle_server_bye(msg)
                             break
                     if rtp_sock in readable:
                         # Drain everything available: a slow reader can build a
@@ -980,6 +1037,20 @@ def place_call(*, host: str, port: int = 5060, ext: str, from_user: str = "sipx"
                                 received_packets.append(pkt)
                         except OSError:
                             pass
+
+        if duration > 0 and not media_loop_ran and not server_bye:
+            # The 200 OK may omit SDP, or --no-sdp may be used.  Still hold
+            # the dialog so a caller can wait for the remote BYE.
+            deadline = time.monotonic() + duration
+            while time.monotonic() < deadline and not server_bye:
+                remaining = max(0.05, deadline - time.monotonic())
+                readable, _, _ = select.select([client.sock], [], [],
+                                               min(0.5, remaining))
+                if client.sock not in readable:
+                    continue
+                msg = client.recv_one(0.01)
+                if msg and msg.is_request and msg.method == "BYE":
+                    handle_server_bye(msg)
 
         # Client BYE unless the server already hung up.
         bye_text = ""

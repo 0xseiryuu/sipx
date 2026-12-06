@@ -17,6 +17,7 @@ from . import __version__
 from . import actions
 from . import enumeration
 from . import explain
+from . import leak
 from . import session
 from . import ui
 from .capture import (
@@ -53,11 +54,12 @@ COMMANDS = [
     ("identities", "From / PAI / Authorization / Contact report"),
     ("hashcat", "captured Digest authentication -> Hashcat mode 11400"),
     ("methods", "enumerate SIP methods and compare auth behavior"),
-    ("extensions", "enumerate extensions with OPTIONS"),
+    ("extensions", "enumerate extensions with INVITE (default) or OPTIONS"),
     ("wizard", "interactively build and send a packet"),
     ("options", "OPTIONS probe (optional Digest authentication)"),
     ("register", "REGISTER / deregistration"),
     ("invite", "start a call, optionally CANCEL/BYE"),
+    ("digest-leak", "active Digest leak test (407 challenge on BYE)"),
     ("bye", "end a captured call early"),
     ("cancel", "CANCEL a captured pending INVITE"),
     ("message", "MESSAGE"),
@@ -954,18 +956,25 @@ def build_parser() -> Parser:
 
     p = sub.add_parser(
         "extensions", aliases=["ext-enum"],
-        help="enumerate extensions with OPTIONS (no ringing)")
+        help="enumerate extensions with INVITE (default) or OPTIONS")
     add_target_args(p)
     add_send_args(p)
-    p.add_argument("--user", default=None, help="From user for OPTIONS")
+    p.add_argument("--user", default=None, help="From user for the probe")
     p.add_argument("--start", type=int, default=100,
                    help="first extension in the range (default: 100)")
     p.add_argument("--end", type=int, default=999,
                    help="last extension in the range (default: 999)")
     p.add_argument("--extensions", default=None,
                    help="explicit list/ranges, e.g. '100,101,200-210'")
+    p.add_argument("--method", type=str.upper, choices=("INVITE", "OPTIONS"),
+                   default="INVITE",
+                   help="probe method: INVITE (default, rings briefly) or "
+                        "OPTIONS (quiet)")
+    p.add_argument("--ring-wait", type=float, default=2.0,
+                   help="seconds an INVITE may ring before CANCEL "
+                        "(default: 2)")
     p.add_argument("--concurrency", type=int, default=4,
-                   help="parallel OPTIONS probes (1-32, default: 4)")
+                   help="parallel probes (1-32, default: 4)")
     p.add_argument("--max", type=int, default=1000,
                    help="safety limit on the number of extensions (default: 1000)")
     p.add_argument("--all", action="store_true",
@@ -1024,6 +1033,33 @@ def build_parser() -> Parser:
     p.add_argument("--rtp-stream", type=int, default=None,
                    help="replay a captured RTP stream from the loaded pcap")
     p.set_defaults(func=cmd_invite)
+
+    p = sub.add_parser("digest-leak",
+                       help="active SIP Digest leak test (407 challenge on BYE)")
+    add_target_args(p)
+    add_send_args(p)
+    p.add_argument("--ext", required=True,
+                   help="phone extension/number used in the To/Request-URI")
+    p.add_argument("--from-user", default=None, help="caller (number/URI)")
+    p.add_argument("--from-display", default=None, help="Caller ID display name")
+    p.add_argument("--realm", default=None,
+                   help="Digest realm (default: --domain or 'sipx')")
+    p.add_argument("--challenge", type=int, choices=(401, 407), default=407,
+                   help="challenge response code (default: 407)")
+    p.add_argument("--wait", type=float, default=60.0,
+                   help="seconds to wait for the phone to hang up (default: 60)")
+    p.add_argument("--auth-wait", type=float, default=10.0,
+                   help="seconds to wait for the authenticated BYE (default: 10)")
+    p.add_argument("--nonce", default=None,
+                   help="fixed challenge nonce (useful for tests)")
+    p.add_argument("--hashcat-out", default=None,
+                   help="write the Hashcat mode 11400 line to this file")
+    p.add_argument("--pcap-out", default=None,
+                   help="save the full SIP conversation as a pcap")
+    p.add_argument("--json", action="store_true", help="machine-readable output")
+    p.add_argument("--yes", action="store_true",
+                   help="confirm that the test may ring and change call state")
+    p.set_defaults(func=cmd_digest_leak)
 
     p = sub.add_parser("bye", help="end a captured call")
     add_target_args(p)
@@ -2199,6 +2235,7 @@ def cmd_extensions(ctx: Context, args) -> None:
     port = args.port or ctx.config.port
     domain = args.domain or ctx.config.domain or host
     user = args.user or ctx.config.user or "sipx"
+    method = args.method.upper()
     try:
         extensions = enumeration.parse_extensions(
             args.extensions, args.start, args.end, max_count=args.max)
@@ -2209,10 +2246,12 @@ def cmd_extensions(ctx: Context, args) -> None:
         print(ui.section("Extension enumeration (dry-run)"))
         print(ui.kv("target", f"{host}:{port}  domain={domain}"))
         print(ui.kv("From user", user))
+        print(ui.kv("method", method + (" (rings briefly)"
+                                        if method == "INVITE" else " (quiet)")))
         print(ui.kv("extensions", f"{len(extensions)} selected"))
         print(ui.kv("sample", ", ".join(extensions[:10])
                     + (" ..." if len(extensions) > 10 else "")))
-        _print_hint("OPTIONS probes are not sent in dry-run mode.")
+        _print_hint(f"{method} probes are not sent in dry-run mode.")
         return
 
     creds = None
@@ -2226,21 +2265,25 @@ def cmd_extensions(ctx: Context, args) -> None:
             creds = _resolve_credentials(ctx, args, user, prompt=False)
     if not args.json:
         if creds is not None:
-            _print_hint(f"Authenticated OPTIONS will use Digest user "
+            _print_hint(f"Authenticated {method} will use Digest user "
                         f"{creds.username}.")
         else:
-            _print_hint("Using unauthenticated OPTIONS probes. Use --auth "
+            _print_hint(f"Using unauthenticated {method} probes. Use --auth "
                         "USER[:PASSWORD] to authenticate.")
+        if method == "INVITE":
+            _print_hint("INVITE rings each extension briefly; use --method "
+                        "OPTIONS for a quiet scan.")
 
     def progress(done: int, total: int, probe) -> None:
         if sys.stdout.isatty() and not args.json:
-            print(f"\r  OPTIONS {done}/{total}: {probe.extension:<8} "
+            print(f"\r  {method} {done}/{total}: {probe.extension:<8} "
                   f"{probe.status:<16}", end="", flush=True)
 
     results = enumeration.enumerate_extensions(
         host=host, port=port, domain=domain, user=user,
         extensions=extensions, credentials=creds, timeout=args.timeout,
-        concurrency=args.concurrency, extra_headers=_headers(args),
+        concurrency=args.concurrency, method=method,
+        ring_wait=args.ring_wait, extra_headers=_headers(args),
         user_agent=args.user_agent or "SIPX/1.0", progress=progress,
     )
     if sys.stdout.isatty() and not args.json:
@@ -2258,15 +2301,18 @@ def cmd_extensions(ctx: Context, args) -> None:
             "port": port,
             "domain": domain,
             "user": user,
+            "method": method,
             "counts": counts,
             "extensions": [probe.to_dict() for probe in results],
         }, ensure_ascii=False, indent=2))
         return
 
     visible = results if args.all else [probe for probe in results if probe.found]
-    print(ui.section("Extension enumeration (OPTIONS)"))
+    print(ui.section(f"Extension enumeration ({method})"))
     print(ui.kv("target", f"{host}:{port}  domain={domain}"))
     print(ui.kv("From user", user))
+    print(ui.kv("method", method + (" (rings briefly)"
+                                    if method == "INVITE" else " (quiet)")))
     print(ui.kv("probes", f"{len(results)}  concurrency={args.concurrency}"))
     if visible:
         ui.print_table(
@@ -2280,8 +2326,15 @@ def cmd_extensions(ctx: Context, args) -> None:
                     "404/timeout rows.")
     print(ui.kv("summary", "  ".join(f"{key}={value}"
                                     for key, value in sorted(counts.items()))))
-    _print_hint("OPTIONS does not ring an extension or change a registration. "
-                "A 401/407 usually means the extension exists but requires auth.")
+    if method == "INVITE":
+        _print_hint("INVITE rings each extension; SIPX sends CANCEL after "
+                    f"{args.ring_wait:g}s. A 401/407 may be the PBX "
+                    "challenging every INVITE; use --auth to see which "
+                    "extensions exist. Use --method OPTIONS for a quiet scan.")
+    else:
+        _print_hint("OPTIONS does not ring an extension or change a "
+                    "registration. A 401/407 usually means the extension "
+                    "exists but requires auth.")
 
 
 def cmd_stats(ctx: Context, args) -> None:
@@ -2415,6 +2468,52 @@ def cmd_invite(ctx: Context, args) -> None:
                                           rtp_stream=rtp_stream,
                                           duration=duration)
     _finish(ctx, args, result)
+
+
+def cmd_digest_leak(ctx: Context, args) -> None:
+    host = _need_host(ctx, args)
+    port = args.port or ctx.config.port
+    domain = args.domain or ctx.config.domain or host
+    from_user = args.from_user or ctx.config.user or "sipx"
+    realm = args.realm or domain
+
+    if not args.dry_run and not args.yes:
+        raise CliError("This test rings the phone and changes call state. "
+                       "Re-run with --yes, or use --dry-run to preview it.")
+
+    credentials = None
+    if not args.no_auth and (args.auth or args.password or args.password_stdin):
+        username = args.auth or from_user
+        credentials = _resolve_credentials(ctx, args, username, prompt=False)
+
+    result = leak.run_digest_leak(
+        host=host, port=port, ext=args.ext, from_user=from_user,
+        from_display=args.from_display, extra_headers=_headers(args),
+        domain=domain, realm=realm, challenge_code=args.challenge,
+        wait=args.wait, auth_wait=args.auth_wait, nonce=args.nonce,
+        credentials=credentials, user_agent=args.user_agent or "SIPX/1.0",
+        timeout=args.timeout,
+        pcap_path=args.pcap_out or args.save_pcap,
+        dry_run=args.dry_run,
+        live=not args.json,
+    )
+
+    if args.json:
+        print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+    else:
+        print(leak.render_result(result))
+
+    if args.hashcat_out:
+        if result.hashcat:
+            path = Path(args.hashcat_out)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(result.hashcat + "\n", encoding="utf-8")
+            if not args.json:
+                _print_ok(f"Hashcat line saved: {path}")
+        elif not args.json:
+            _print_warn("No Hashcat line was generated; the output file was not written.")
+
+    ctx.last_report = None
 
 
 def cmd_bye(ctx: Context, args) -> None:
@@ -2802,7 +2901,8 @@ def _menu(ctx: Context) -> None:
         ("11", "Live monitoring and SIP exchange selection"),
         ("12", "Interact with captured SIP exchanges"),
         ("13", "Method enumeration (unauthenticated vs authenticated)"),
-        ("14", "Extension enumeration with OPTIONS"),
+        ("14", "Extension enumeration (INVITE default, OPTIONS quiet)"),
+        ("15", "Digest leak test (407 challenge on BYE)"),
         ("0", "Exit"),
     ]
     print(ui.section("Menu"))
@@ -2842,7 +2942,19 @@ def _menu(ctx: Context) -> None:
         _run_line(ctx, "methods --yes")
     elif choice == "14":
         selection = ui.ask("Extension range/list", default="100-999")
-        _run_line(ctx, f'extensions --extensions "{selection}"')
+        method = ui.choose("Probe method", [
+            ("INVITE", "INVITE - rings briefly, then CANCEL (default)"),
+            ("OPTIONS", "OPTIONS - quiet scan, no ringing"),
+        ])
+        _run_line(ctx, f'extensions --extensions "{selection}" '
+                       f'--method {method}')
+    elif choice == "15":
+        host = ui.ask("Phone IP/host", default=ctx.config.host or None)
+        ext = ui.ask("Phone extension", default="213")
+        realm = ui.ask("Digest realm", default=ctx.config.domain or host or "sipx")
+        wait = ui.ask("Wait for hang-up (seconds)", default="60")
+        _run_line(ctx, f'digest-leak --host "{host}" --ext "{ext}" '
+                       f'--realm "{realm}" --wait {wait} --yes')
     elif choice == "0":
         raise SystemExit(0)
 

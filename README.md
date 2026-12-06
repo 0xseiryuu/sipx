@@ -76,6 +76,10 @@ sipx> dialogs
 sipx> interact
 ```
 
+`extensions` uses `INVITE` by default and sends `CANCEL` after `--ring-wait`
+seconds (default 2), so each extension rings briefly. Add `--method OPTIONS` for
+a quiet scan that does not ring.
+
 Use `interfaces` to find the adapter carrying your lab traffic. After `sniff` finishes, `dialogs` lists captured calls and registrations. `interact` lets you select an exchange and then choose an action from its menu. Menu numbers depend on the selected exchange. For a registered `REGISTER` exchange, the **Build Hashcat digest hash** action can export a mode 11400 record.
 
 Type `exit` to leave the shell.
@@ -89,10 +93,12 @@ Run these from PowerShell after editing `sipx.json`. Replace placeholder values 
 ```powershell
 python sipx.py methods --user YOUR_USER --safe
 python sipx.py extensions --extensions 100-110 --user YOUR_USER --auth YOUR_USER
+python sipx.py extensions --extensions 100-110 --user YOUR_USER --method OPTIONS
 python sipx.py sniff --iface "YOUR_ADAPTER" --timeout 30 --save captures\session.pcap
 python sipx.py --pcap captures\session.pcap dialogs
 python sipx.py --pcap captures\session.pcap hashcat --out captures\digest.hash
 python sipx.py invite --ext 102 --from-user YOUR_USER --from-display "Demo Caller" --dry-run --no-auth
+python sipx.py digest-leak --host 192.0.2.20 --ext 102 --realm pbx.example.test --dry-run
 python sipx.py rtp --target 192.0.2.20:4000 --tone 1000 --duration 5 --dry-run
 ```
 
@@ -105,6 +111,30 @@ To try an exported record with Hashcat, download Hashcat and a wordlist separate
 ```
 
 For all commands and flags, run `python sipx.py --help` or `python sipx.py <command> --help`.
+
+## Active tests
+
+`digest-leak` calls a phone directly and waits for the callee to hang up. It
+answers the phone's `BYE` with `407 Proxy Authentication Required` and records
+the authenticated `BYE` retry. If the phone returns a usable Digest, SIPX
+prints a Hashcat mode 11400 line:
+
+```powershell
+python sipx.py digest-leak --host 192.0.2.20 --ext 102 --realm pbx.example.test --wait 60 --yes
+python sipx.py digest-leak --host 192.0.2.20 --ext 102 --realm pbx.example.test --wait 60 --yes --hashcat-out captures\leak.hash --pcap-out captures\leak.pcap
+```
+
+The test rings the phone and changes call state; use `--dry-run` to preview the
+`INVITE`. The phone must be reachable directly. Behind a PBX or NAT the direct
+`INVITE` may not be answered and the result is `INCONCLUSIVE`. Results are
+`VULNERABLE`, `NOT VULNERABLE`, `INCONCLUSIVE`, or `UNSUPPORTED DIGEST`.
+
+Extension enumeration with the default `INVITE` is also active: each candidate
+rings briefly, and SIPX sends `CANCEL` after `--ring-wait` seconds. Use
+`--method OPTIONS` when the phones must not ring. `200 OK` means available,
+`180`/`183` means ringing, `401`/`407` usually means authentication is required,
+and `404` or timeout is treated as absent. Some PBXs challenge every INVITE
+before routing, so authenticate to distinguish existing extensions.
 
 ## Files and local data
 

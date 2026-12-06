@@ -5,9 +5,11 @@ probes each method without credentials and, when available, with Digest
 credentials.  The comparison shows which methods are accepted without
 authentication, which is the usual goal of this lab exercise.
 
-Extension enumeration sends an OPTIONS request to each extension.  OPTIONS does
-not start a call or change a registration, so it is the least intrusive way to
-classify responses.
+Extension enumeration sends a probe to each extension and classifies the
+response.  INVITE is the default because phones often ignore OPTIONS; SIPX
+sends a CANCEL as soon as the extension rings so the call is not left up.
+OPTIONS remains available with ``--method OPTIONS`` for a quiet scan that does
+not ring or change a registration.
 
 Both helpers send real SIP requests.  Use them only on systems you are
 authorized to test.
@@ -21,6 +23,7 @@ from dataclasses import dataclass
 from typing import Callable, Iterable, Sequence
 
 from . import actions
+from .sipmsg import SipMessage, parse_uri
 
 
 DEFAULT_METHODS = (
@@ -126,6 +129,30 @@ def _final_code(result: actions.SendResult | None) -> int | None:
 def _needs_auth(result: actions.SendResult) -> bool:
     code = _final_code(result)
     return code is not None and not 200 <= code < 300
+
+
+def _note_for_code(code: int | None) -> str:
+    if code is None:
+        return "timeout"
+    if 200 <= code < 300:
+        return "available"
+    if code in (401, 407):
+        return "auth required"
+    if code == 403:
+        return "forbidden"
+    if code == 404:
+        return "not found"
+    if code in (480, 486, 600):
+        return "offline/busy"
+    if code == 405:
+        return "method not allowed"
+    if code == 487:
+        return "no answer"
+    if code == 488:
+        return "not acceptable"
+    if code >= 500:
+        return "server error"
+    return f"status {code}"
 
 
 def _safe_send(**kwargs) -> actions.SendResult:
@@ -315,36 +342,57 @@ def probe_methods(*, host: str, port: int = 5060, domain: str | None = None,
 class ExtensionProbe:
     extension: str
     result: actions.SendResult
+    method: str = "OPTIONS"
+
+    def _invite_responses(self) -> list[SipMessage]:
+        """Responses that belong to the INVITE transaction, not CANCEL/BYE."""
+        return [
+            msg for msg in self.result.responses
+            if msg.is_response and msg.cseq_method in (None, "INVITE")
+        ]
+
+    def _invite_outcome(self) -> tuple[str, str]:
+        """Return ``(note, status summary)`` for an INVITE probe."""
+        responses = self._invite_responses()
+        for msg in responses:
+            code = msg.status_code or 0
+            if 200 <= code < 300:
+                return "available", msg.summary()
+        for msg in responses:
+            code = msg.status_code or 0
+            if 180 <= code < 200:
+                return "ringing", msg.summary()
+        finals = [msg for msg in responses if (msg.status_code or 0) >= 200]
+        if finals:
+            final = finals[-1]
+            return _note_for_code(final.status_code), final.summary()
+        if responses:
+            # Only 100 Trying arrived; the CANCEL ended the transaction.
+            return "no answer", responses[-1].summary()
+        if self.result.note.startswith("error:"):
+            return self.result.note, "-"
+        return "timeout", "timeout"
 
     @property
     def status(self) -> str:
+        if self.method == "INVITE":
+            return self._invite_outcome()[1]
         return result_status(self.result)
 
     @property
     def note(self) -> str:
+        if self.method == "INVITE":
+            return self._invite_outcome()[0]
         code = _final_code(self.result)
         if code is None:
-            return "error" if self.result.note.startswith("error:") else "timeout"
-        if 200 <= code < 300:
-            return "available"
-        if code in (401, 407):
-            return "auth required"
-        if code == 403:
-            return "forbidden"
-        if code == 404:
-            return "not found"
-        if code in (480, 486, 600):
-            return "offline/busy"
-        if code == 405:
-            return "method not allowed"
-        if code >= 500:
-            return "server error"
-        return f"status {code}"
+            return ("error" if self.result.note.startswith("error:")
+                    else "timeout")
+        return _note_for_code(code)
 
     @property
     def found(self) -> bool:
         return self.note in {"available", "auth required", "forbidden",
-                             "offline/busy"}
+                             "offline/busy", "ringing", "not acceptable"}
 
     @property
     def allow(self) -> list[str]:
@@ -353,6 +401,7 @@ class ExtensionProbe:
     def to_dict(self) -> dict[str, object]:
         return {
             "extension": self.extension,
+            "method": self.method,
             "status": self.status,
             "note": self.note,
             "found": self.found,
@@ -360,11 +409,46 @@ class ExtensionProbe:
         }
 
 
+def _probe_extension_invite(*, extension: str, host: str, port: int,
+                            domain: str, user: str,
+                            credentials: actions.Credentials | None,
+                            timeout: float,
+                            extra_headers: Sequence[tuple[str, str]],
+                            user_agent: str,
+                            ring_wait: float) -> ExtensionProbe:
+    """Probe one extension with INVITE, then CANCEL as soon as it rings."""
+    ext = extension
+    if ext.lower().startswith(("sip:", "sips:")):
+        parsed = parse_uri(ext)
+        ext = (parsed.user if parsed else "") or extension
+    try:
+        result = actions.place_call(
+            host=host, port=port, ext=ext, from_user=user, domain=domain,
+            credentials=credentials, duration=0.0,
+            cancel_after=max(0.2, ring_wait), cancel_drain=0.5,
+            timeout=timeout, extra_headers=list(extra_headers),
+            user_agent_value=user_agent,
+        )
+    except Exception as exc:  # noqa: BLE001 - one failed probe must not stop the scan
+        result = actions.SendResult(
+            method="INVITE", request="", ok=False,
+            note=f"error: {type(exc).__name__}: {exc}")
+    return ExtensionProbe(extension=extension, result=result, method="INVITE")
+
+
 def _probe_extension(*, extension: str, host: str, port: int, domain: str,
                      user: str, credentials: actions.Credentials | None,
                      timeout: float,
                      extra_headers: Sequence[tuple[str, str]],
-                     user_agent: str) -> ExtensionProbe:
+                     user_agent: str, method: str = "OPTIONS",
+                     ring_wait: float = 2.0) -> ExtensionProbe:
+    method = method.upper()
+    if method == "INVITE":
+        return _probe_extension_invite(
+            extension=extension, host=host, port=port, domain=domain,
+            user=user, credentials=credentials, timeout=timeout,
+            extra_headers=extra_headers, user_agent=user_agent,
+            ring_wait=ring_wait)
     if extension.lower().startswith(("sip:", "sips:")):
         request_uri = extension
     else:
@@ -375,7 +459,7 @@ def _probe_extension(*, extension: str, host: str, port: int, domain: str,
         to_uri=request_uri, timeout=timeout, extra_headers=list(extra_headers),
         user_agent_value=user_agent,
     )
-    return ExtensionProbe(extension=extension, result=result)
+    return ExtensionProbe(extension=extension, result=result, method="OPTIONS")
 
 
 def _extension_sort_key(value: str) -> tuple[int, int | str]:
@@ -390,11 +474,20 @@ def enumerate_extensions(*, host: str, port: int = 5060,
                          extensions: Sequence[str],
                          credentials: actions.Credentials | None = None,
                          timeout: float = 1.5, concurrency: int = 4,
+                         method: str = "INVITE", ring_wait: float = 2.0,
                          extra_headers: Sequence[tuple[str, str]] | None = None,
                          user_agent: str = "SIPX/1.0",
                          progress: Callable[[int, int, ExtensionProbe], None] | None = None
                          ) -> list[ExtensionProbe]:
-    """Probe each extension with OPTIONS and return results sorted by number."""
+    """Probe each extension with INVITE (default) or OPTIONS.
+
+    INVITE probes send a CANCEL after ``ring_wait`` seconds so a ringing
+    extension is not left with an active call.  OPTIONS is quiet but some
+    phones ignore it or answer with an unhelpful 405.
+    """
+    method = method.upper()
+    if method not in ("INVITE", "OPTIONS"):
+        raise ValueError("method must be INVITE or OPTIONS")
     domain = domain or host
     headers = list(extra_headers or [])
     workers = max(1, min(int(concurrency), 32))
@@ -406,7 +499,8 @@ def enumerate_extensions(*, host: str, port: int = 5060,
                 _probe_extension, extension=extension, host=host, port=port,
                 domain=domain, user=user, credentials=credentials,
                 timeout=timeout, extra_headers=headers,
-                user_agent=user_agent): extension
+                user_agent=user_agent, method=method,
+                ring_wait=ring_wait): extension
             for extension in extensions
         }
         for done, future in enumerate(as_completed(futures), 1):
