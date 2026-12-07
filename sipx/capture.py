@@ -55,6 +55,7 @@ def local_interfaces() -> list[dict[str, object]]:
             ips = [str(ip) for ip in raw_ips]
         result.append({
             "name": iface.name,
+            "pcap_name": getattr(iface, "network_name", "") or iface.name,
             "description": getattr(iface, "description", "") or "",
             "mac": getattr(iface, "mac", "") or "",
             "ips": ips,

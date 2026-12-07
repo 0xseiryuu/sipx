@@ -112,6 +112,54 @@ To try an exported record with Hashcat, download Hashcat and a wordlist separate
 
 For all commands and flags, run `python sipx.py --help` or `python sipx.py <command> --help`.
 
+## RTP injection
+
+`rtp` sends a raw RTP stream to a target without SIP signaling. The source can
+be a generated tone, an uncompressed G.711 WAV file, DTMF telephone events, a
+captured RTP stream, or silence:
+
+```powershell
+python sipx.py rtp --target 192.0.2.20:4000 --tone 1000 --duration 5
+python sipx.py rtp --target 192.0.2.20:4000 --wav tone.wav
+python sipx.py rtp --target 192.0.2.20:4000 --dtmf 1234 --duration 5
+python sipx.py --pcap captures\session.pcapng rtp --stream 1 --target 192.0.2.20:4000
+```
+
+`--spoof-stream N` reuses the source IP:port, SSRC, and RTP position of a
+captured active stream. The destination is taken from that stream, so do not
+combine it with `--target`. By default the forged packets go through the Npcap
+loopback device, which is useful when the receiver is on this computer:
+
+```powershell
+python sipx.py --pcap captures\session.pcapng rtp --spoof-stream 1 --tone 1000 --duration 5
+```
+
+For a remote receiver, select the routed Npcap adapter. The adapter must match
+the route to the captured destination:
+
+```powershell
+python sipx.py --pcap captures\session.pcapng rtp --spoof-stream 1 --inject-iface "YOUR_ADAPTER" --tone 1000 --duration 5
+```
+
+`--live-ref` captures the current RTP from the active call just before
+injection instead of using the last packet in the stored capture. It uses the
+previous `sniff --iface` adapter unless `--live-iface` is given:
+
+```powershell
+python sipx.py --pcap captures\session.pcapng rtp --spoof-stream 1 --live-ref --live-iface "YOUR_ADAPTER" --tone 1000 --duration 5
+```
+
+Injection reuses the captured SSRC and estimates sequence/timestamp from the
+last audio packet and elapsed time. The original sender is still transmitting,
+so packets may collide or be ignored, and SIPX cannot confirm delivery or
+playback. The call must still be active, and the stream must be 20 ms G.711
+(PCMU or PCMA). Npcap is required; DTMF and `--fast` are not available with
+`--spoof-stream`.
+
+In the interactive `interact` menu, **Send RTP to a selected stream
+destination** offers the same three delivery modes: regular UDP, Npcap loopback,
+and Npcap network interface, plus a captured/WAV/tone/silence source.
+
 ## Active tests
 
 `digest-leak` calls a phone directly and waits for the callee to hang up. It
