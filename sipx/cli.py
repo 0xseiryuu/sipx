@@ -30,6 +30,7 @@ from .capture import (
 )
 from .config import Config, ROOT
 from .actions import dialog_pbx_host
+from .crack import crack_hashes, load_hashes
 from .dialogs import CaptureState, SipDialog
 from .digest import (
     HASHCAT_MODE,
@@ -55,6 +56,7 @@ COMMANDS = [
     ("rtp", "RTP injection (tone/WAV/DTMF/replay)"),
     ("identities", "From / PAI / Authorization / Contact report"),
     ("hashcat", "captured Digest authentication -> Hashcat mode 11400"),
+    ("digest-crack", "crack Hashcat $sip$ records with a wordlist"),
     ("methods", "enumerate SIP methods and compare auth behavior"),
     ("extensions", "enumerate extensions with INVITE (default) or OPTIONS"),
     ("wizard", "interactively build and send a packet"),
@@ -984,6 +986,22 @@ def build_parser() -> Parser:
     p.set_defaults(func=cmd_hashcat)
 
     p = sub.add_parser(
+        "digest-crack", aliases=["digest_crack", "crack"],
+        help="crack Hashcat mode 11400 ($sip$) records with a wordlist")
+    p.add_argument("--hash", required=True, metavar="FILE|HASH",
+                   help="$sip$ file or one literal $sip$ line")
+    p.add_argument("--wordlist", required=True, metavar="FILE",
+                   help="dictionary with one candidate password per line")
+    p.add_argument("--max-candidates", type=int, default=None, metavar="N",
+                   help="stop after N candidates")
+    p.add_argument("--out", default=None,
+                   help="write found user:password lines to this file")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--quiet", action="store_true",
+                   help="suppress the progress line")
+    p.set_defaults(func=cmd_digest_crack)
+
+    p = sub.add_parser(
         "methods", aliases=["method-enum"],
         help="enumerate SIP methods and compare unauthenticated/authenticated "
              "responses")
@@ -1467,6 +1485,7 @@ _CALL_ACTION_LABELS = {
     "detail": "Show detail & timeline",
     "identities": "Identity report (whole capture)",
     "hashcat": "Build Hashcat digest hash (mode 11400)",
+    "digest_crack": "Crack a Hashcat $sip$ hash with a wordlist (standalone)",
     "streams": "RTP streams (whole capture)",
     "audio": "Extract selected RTP audio to WAV",
     "savepcap": "Save this exchange as pcap (SIP + RTP)",
@@ -1546,6 +1565,7 @@ def _call_actions(ctx: Context, dialog) -> None:
         if dialog.state in ("terminated", "cancelled", "failed"):
             labels["bye"] = "Send BYE (historical dialog - may return 481)"
         options = [(key, labels.get(key, key)) for key in available]
+        options.append(("digest_crack", labels["digest_crack"]))
         try:
             key = ui.choose("What do you want to do with this exchange?", options)
         except (EOFError, KeyboardInterrupt):
@@ -1580,6 +1600,13 @@ def _call_action(ctx: Context, dialog, key: str) -> None:
         cmd_hashcat(ctx, SimpleNamespace(
             dialog=dialog.index, unconfirmed=include_all, json=False,
             out=out or None, index=None, all_records=False))
+        return
+    if key == "digest_crack":
+        source = ui.ask("Hashcat $sip$ hash or file").strip('"')
+        wordlist = ui.ask("Wordlist file").strip('"')
+        cmd_digest_crack(ctx, SimpleNamespace(
+            hash=source, wordlist=wordlist, max_candidates=None,
+            out=None, json=False, quiet=False))
         return
     if key == "streams":
         cmd_streams(ctx, SimpleNamespace(json=False))
@@ -2406,6 +2433,114 @@ def cmd_hashcat(ctx: Context, args) -> None:
                 "passwords.")
 
 
+def cmd_digest_crack(ctx: Context, args) -> None:
+    try:
+        loaded = load_hashes(args.hash)
+        max_candidates = getattr(args, "max_candidates", None)
+        if max_candidates is not None and max_candidates < 1:
+            raise ValueError("--max-candidates must be a positive number.")
+        wordlist = Path(args.wordlist).expanduser()
+        if not wordlist.is_file():
+            raise ValueError(f"Wordlist not found: {wordlist}")
+    except ValueError as exc:
+        raise CliError(str(exc)) from exc
+
+    as_json = getattr(args, "json", False)
+    show_progress = (not getattr(args, "quiet", False) and not as_json
+                     and sys.stderr.isatty())
+
+    if not as_json:
+        print(ui.section("Digest dictionary crack - Hashcat mode 11400"))
+        print(ui.kv("Hash source", loaded.source))
+        print(ui.kv("Hashes", f"{len(loaded.hashes)} record(s)"))
+        print(ui.kv("Wordlist", str(wordlist)))
+        for reason in loaded.skipped:
+            _print_warn(f"Skipped {reason}")
+
+    def progress(done: int, elapsed: float) -> None:
+        rate = done / elapsed if elapsed > 0 else 0.0
+        sys.stderr.write(f"\r  tried {done:,} candidates ({rate:,.0f}/s)")
+        sys.stderr.flush()
+
+    report = crack_hashes(
+        loaded.hashes, wordlist,
+        max_candidates=max_candidates,
+        progress=progress if show_progress else None,
+    )
+    if show_progress:
+        sys.stderr.write("\r" + " " * 60 + "\r")
+        sys.stderr.flush()
+
+    out_path: Path | None = None
+    out_count = 0
+    if getattr(args, "out", None):
+        found = [result for result in report.results if result.found]
+        if found:
+            out_path = Path(args.out)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            lines = [f"{result.hash.username}:{result.password}"
+                     for result in found]
+            out_path.write_text("\n".join(lines) + "\n", encoding="utf-8",
+                                newline="\n")
+            out_count = len(lines)
+
+    if as_json:
+        records = []
+        for number, result in enumerate(report.results, 1):
+            records.append({
+                "index": number,
+                **result.hash.to_dict(),
+                "found": result.found,
+                "password": result.password,
+                "attempts": result.attempts,
+            })
+        data = {
+            "source": loaded.source,
+            "mode": HASHCAT_MODE,
+            "wordlist": report.wordlist,
+            "candidates": report.candidates,
+            "elapsed_seconds": round(report.elapsed, 3),
+            "cracked": report.cracked,
+            "records": records,
+            "skipped": loaded.skipped,
+        }
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return
+
+    rows = []
+    for number, result in enumerate(report.results, 1):
+        digest = result.hash
+        rows.append([
+            str(number),
+            short(digest.username, 20),
+            short(digest.realm, 28),
+            digest.method,
+            digest.qop or "-",
+            short(result.password, 40) if result.found else "-",
+        ])
+    ui.print_table(["#", "user", "realm", "method", "qop", "password"],
+                   rows, max_widths=[3, 20, 28, 10, 6, 42])
+    print()
+    print(ui.kv("Tried", f"{report.candidates:,} candidate(s) in "
+                          f"{report.elapsed:.2f}s ({report.rate:,.0f}/s)"))
+    if report.cracked:
+        _print_ok(f"{report.cracked}/{len(report.results)} hash(es) cracked")
+        missing = len(report.results) - report.cracked
+        if missing:
+            _print_warn(f"{missing} hash(es) not cracked.")
+    else:
+        _print_warn("No hash was cracked with this wordlist.")
+        _print_hint("Try a larger dictionary or Hashcat with rules/masks.")
+    if out_path is not None:
+        _print_ok(f"{out_count} credential(s) -> {out_path}")
+    elif getattr(args, "out", None):
+        _print_warn("Nothing to write: no password was found.")
+    else:
+        _print_hint("Add --out <file> to save the found user:password lines.")
+    _print_hint("Use recovered passwords only on accounts you are authorized "
+                "to test.")
+
+
 def _save_sent_pcap(path: str | None,
                     results: Iterable[actions.SendResult | None]) -> None:
     if not path:
@@ -3205,6 +3340,7 @@ def _menu(ctx: Context) -> None:
         ("13", "Method enumeration (unauthenticated vs authenticated)"),
         ("14", "Extension enumeration (INVITE default, OPTIONS quiet)"),
         ("15", "Digest leak test (407 challenge on BYE)"),
+        ("16", "Digest dictionary crack (Hashcat $sip$ + wordlist)"),
         ("0", "Exit"),
     ]
     print(ui.section("Menu"))
@@ -3257,6 +3393,15 @@ def _menu(ctx: Context) -> None:
         wait = ui.ask("Wait for hang-up (seconds)", default="60")
         _run_line(ctx, f'digest-leak --host "{host}" --ext "{ext}" '
                        f'--realm "{realm}" --wait {wait} --yes')
+    elif choice == "16":
+        source = ui.ask("Hashcat $sip$ hash or file").strip('"')
+        wordlist = ui.ask("Wordlist file").strip('"')
+        try:
+            cmd_digest_crack(ctx, SimpleNamespace(
+                hash=source, wordlist=wordlist, max_candidates=None,
+                out=None, json=False, quiet=False))
+        except CliError as exc:
+            _print_error(exc)
     elif choice == "0":
         raise SystemExit(0)
 

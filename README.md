@@ -110,6 +110,20 @@ To try an exported record with Hashcat, download Hashcat and a wordlist separate
 .\hashcat.exe -m 11400 -a 0 .\digest.hash .\wordlist.txt
 ```
 
+## Hashcat alternative
+
+`digest-crack` (aliases `digest_crack` and `crack`) checks a `$sip$` record against a local wordlist without Hashcat. It is fully offline and needs no target host:
+
+```powershell
+python sipx.py digest-crack --hash captures\digest.hash --wordlist wordlist.txt
+python sipx.py digest-crack --hash '$sip$*...' --wordlist wordlist.txt --out captures\found.txt
+python sipx.py digest-crack --hash captures\digest.hash --wordlist wordlist.txt --json
+```
+
+`--hash` accepts a file or one literal `$sip$` line, including a `hashcat --show` line. `--wordlist` is required. `--out` writes recovered `user:password` pairs, and `--max-candidates N` limits a quick check. The command supports the same mode 11400 cases as the exporter: `MD5` and `MD5-sess`, with no `qop` or `qop=auth`.
+
+Python is convenient for small lists; Hashcat with rules or masks is much faster for large dictionaries. Both use the same `$sip$` format. The interactive main menu offers the command as item **16**, and `interact` adds a standalone **Crack a Hashcat $sip$ hash with a wordlist** action.
+
 For all commands and flags, run `python sipx.py --help` or `python sipx.py <command> --help`.
 
 ## RTP injection
