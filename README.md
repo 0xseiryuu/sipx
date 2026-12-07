@@ -9,7 +9,7 @@ SIPX is a command-line console for inspecting SIP/RTP traffic and building test 
 - [Npcap](https://npcap.com/) for local live capture on Windows
 - Git to clone the repository
 
-SIPX does not include credentials, private SSH keys, or packet captures. Use the tool only on systems and networks where you have permission to test.
+Use the tool only on systems and networks where you have permission to test.
 
 ## Install
 
